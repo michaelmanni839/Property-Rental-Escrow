@@ -8,9 +8,13 @@
 (define-constant ERR_INVALID_STATE (err u106))
 (define-constant ERR_EXPIRED (err u107))
 (define-constant ERR_DISPUTE_ACTIVE (err u108))
+(define-constant ERR_MAINTENANCE_EXISTS (err u109))
+(define-constant ERR_INVALID_AMOUNT (err u110))
+(define-constant ERR_WORK_NOT_APPROVED (err u111))
 
 (define-data-var next-property-id uint u1)
 (define-data-var next-rental-id uint u1)
+(define-data-var next-maintenance-id uint u1)
 (define-data-var contract-fee uint u50)
 
 (define-map properties
@@ -73,6 +77,31 @@
     }
 )
 
+(define-map maintenance-requests
+    { maintenance-id: uint }
+    {
+        rental-id: uint,
+        tenant: principal,
+        landlord: principal,
+        description: (string-ascii 300),
+        priority: (string-ascii 10),
+        status: (string-ascii 20),
+        estimated-cost: (optional uint),
+        actual-cost: (optional uint),
+        created-at: uint,
+        completed-at: (optional uint),
+    }
+)
+
+(define-map maintenance-escrow
+    { maintenance-id: uint }
+    {
+        deposited-amount: uint,
+        required-amount: uint,
+        released: bool,
+    }
+)
+
 (define-read-only (get-property (property-id uint))
     (map-get? properties { property-id: property-id })
 )
@@ -101,6 +130,14 @@
 
 (define-read-only (get-contract-fee)
     (var-get contract-fee)
+)
+
+(define-read-only (get-maintenance-request (maintenance-id uint))
+    (map-get? maintenance-requests { maintenance-id: maintenance-id })
+)
+
+(define-read-only (get-maintenance-escrow (maintenance-id uint))
+    (map-get? maintenance-escrow { maintenance-id: maintenance-id })
 )
 
 (define-public (create-property
@@ -355,4 +392,121 @@
 
 (define-read-only (get-rental-count)
     (- (var-get next-rental-id) u1)
+)
+
+(define-read-only (get-maintenance-count)
+    (- (var-get next-maintenance-id) u1)
+)
+
+(define-public (submit-maintenance-request
+        (rental-id uint)
+        (description (string-ascii 300))
+        (priority (string-ascii 10))
+    )
+    (let (
+            (rental (unwrap! (get-rental-agreement rental-id) ERR_NOT_FOUND))
+            (maintenance-id (var-get next-maintenance-id))
+        )
+        (asserts! (is-eq tx-sender (get tenant rental)) ERR_UNAUTHORIZED)
+        (asserts! (is-eq (get status rental) "active") ERR_INVALID_STATE)
+        (asserts! (> (len description) u0) ERR_INVALID_PROPERTY)
+        (map-set maintenance-requests { maintenance-id: maintenance-id } {
+            rental-id: rental-id,
+            tenant: tx-sender,
+            landlord: (get landlord rental),
+            description: description,
+            priority: priority,
+            status: "pending",
+            estimated-cost: none,
+            actual-cost: none,
+            created-at: stacks-block-height,
+            completed-at: none,
+        })
+        (var-set next-maintenance-id (+ maintenance-id u1))
+        (ok maintenance-id)
+    )
+)
+
+(define-public (provide-maintenance-estimate
+        (maintenance-id uint)
+        (estimated-cost uint)
+    )
+    (let ((request (unwrap! (get-maintenance-request maintenance-id) ERR_NOT_FOUND)))
+        (asserts! (is-eq tx-sender (get landlord request)) ERR_UNAUTHORIZED)
+        (asserts! (is-eq (get status request) "pending") ERR_INVALID_STATE)
+        (asserts! (> estimated-cost u0) ERR_INVALID_AMOUNT)
+        (map-set maintenance-requests { maintenance-id: maintenance-id }
+            (merge request {
+                estimated-cost: (some estimated-cost),
+                status: "estimated",
+            })
+        )
+        (ok true)
+    )
+)
+
+(define-public (approve-maintenance-work (maintenance-id uint))
+    (let (
+            (request (unwrap! (get-maintenance-request maintenance-id) ERR_NOT_FOUND))
+            (estimated-cost (unwrap! (get estimated-cost request) ERR_INVALID_STATE))
+        )
+        (asserts! (is-eq tx-sender (get tenant request)) ERR_UNAUTHORIZED)
+        (asserts! (is-eq (get status request) "estimated") ERR_INVALID_STATE)
+        (try! (stx-transfer? estimated-cost tx-sender (as-contract tx-sender)))
+        (map-set maintenance-requests { maintenance-id: maintenance-id }
+            (merge request { status: "approved" })
+        )
+        (map-set maintenance-escrow { maintenance-id: maintenance-id } {
+            deposited-amount: estimated-cost,
+            required-amount: estimated-cost,
+            released: false,
+        })
+        (ok true)
+    )
+)
+
+(define-public (complete-maintenance-work
+        (maintenance-id uint)
+        (actual-cost uint)
+    )
+    (let (
+            (request (unwrap! (get-maintenance-request maintenance-id) ERR_NOT_FOUND))
+            (escrow (unwrap! (get-maintenance-escrow maintenance-id) ERR_NOT_FOUND))
+        )
+        (asserts! (is-eq tx-sender (get landlord request)) ERR_UNAUTHORIZED)
+        (asserts! (is-eq (get status request) "approved") ERR_INVALID_STATE)
+        (asserts! (> actual-cost u0) ERR_INVALID_AMOUNT)
+        (asserts! (<= actual-cost (get deposited-amount escrow))
+            ERR_INSUFFICIENT_FUNDS
+        )
+        (let ((refund-amount (- (get deposited-amount escrow) actual-cost)))
+            (try! (as-contract (stx-transfer? actual-cost tx-sender (get landlord request))))
+            (if (> refund-amount u0)
+                (try! (as-contract (stx-transfer? refund-amount tx-sender (get tenant request))))
+                true
+            )
+            (map-set maintenance-requests { maintenance-id: maintenance-id }
+                (merge request {
+                    actual-cost: (some actual-cost),
+                    status: "completed",
+                    completed-at: (some stacks-block-height),
+                })
+            )
+            (map-set maintenance-escrow { maintenance-id: maintenance-id }
+                (merge escrow { released: true })
+            )
+            (ok true)
+        )
+    )
+)
+
+(define-public (reject-maintenance-estimate (maintenance-id uint))
+    (let ((request (unwrap! (get-maintenance-request maintenance-id) ERR_NOT_FOUND)))
+        (asserts! (is-eq tx-sender (get tenant request)) ERR_UNAUTHORIZED)
+        (asserts! (is-eq (get status request) "estimated") ERR_INVALID_STATE)
+        (map-set maintenance-requests { maintenance-id: maintenance-id }
+            (merge request { status: "rejected" })
+        )
+        (ok true)
+    )
 )
