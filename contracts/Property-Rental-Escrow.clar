@@ -510,3 +510,99 @@
         (ok true)
     )
 )
+
+(define-map approved-arbiters
+    { arbiter: principal }
+    { approved: bool }
+)
+
+(define-map dispute-arbiters
+    { rental-id: uint }
+    { arbiter: principal }
+)
+
+(define-read-only (is-approved-arbiter (arbiter principal))
+    (match (map-get? approved-arbiters { arbiter: arbiter })
+        a (get approved a)
+        false
+    )
+)
+
+(define-read-only (get-assigned-arbiter (rental-id uint))
+    (map-get? dispute-arbiters { rental-id: rental-id })
+)
+
+(define-public (register-arbiter (arbiter principal))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (map-set approved-arbiters { arbiter: arbiter } { approved: true })
+        (ok true)
+    )
+)
+
+(define-public (unregister-arbiter (arbiter principal))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (map-set approved-arbiters { arbiter: arbiter } { approved: false })
+        (ok true)
+    )
+)
+
+(define-public (assign-arbiter
+        (rental-id uint)
+        (arbiter principal)
+    )
+    (let (
+            (dispute (unwrap! (get-dispute rental-id) ERR_NOT_FOUND))
+            (arb-approved (is-approved-arbiter arbiter))
+        )
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (is-eq (get status dispute) "open") ERR_INVALID_STATE)
+        (asserts! arb-approved ERR_UNAUTHORIZED)
+        (map-set dispute-arbiters { rental-id: rental-id } { arbiter: arbiter })
+        (ok true)
+    )
+)
+
+(define-public (arbiter-resolve-dispute
+        (rental-id uint)
+        (tenant-gets uint)
+        (landlord-gets uint)
+    )
+    (let (
+            (assignment (unwrap! (map-get? dispute-arbiters { rental-id: rental-id })
+                ERR_NOT_FOUND
+            ))
+            (rental (unwrap! (get-rental-agreement rental-id) ERR_NOT_FOUND))
+            (dispute (unwrap! (get-dispute rental-id) ERR_NOT_FOUND))
+            (escrow (unwrap! (get-escrow-balance rental-id) ERR_NOT_FOUND))
+        )
+        (asserts! (is-eq tx-sender (get arbiter assignment)) ERR_UNAUTHORIZED)
+        (asserts! (is-eq (get status dispute) "open") ERR_INVALID_STATE)
+        (asserts! (is-approved-arbiter tx-sender) ERR_UNAUTHORIZED)
+        (asserts!
+            (is-eq (+ tenant-gets landlord-gets) (get total-balance escrow))
+            ERR_INVALID_STATE
+        )
+        (if (> tenant-gets u0)
+            (try! (as-contract (stx-transfer? tenant-gets tx-sender (get tenant rental))))
+            true
+        )
+        (if (> landlord-gets u0)
+            (try! (as-contract (stx-transfer? landlord-gets tx-sender (get landlord rental))))
+            true
+        )
+        (map-set disputes { rental-id: rental-id }
+            (merge dispute {
+                status: "resolved",
+                resolved-at: (some stacks-block-height),
+            })
+        )
+        (map-set escrow-balances { rental-id: rental-id } {
+            security-deposit: u0,
+            pending-rent: u0,
+            total-balance: u0,
+        })
+        (ok true)
+    )
+)
